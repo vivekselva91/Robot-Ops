@@ -1,6 +1,6 @@
 # Predictive maintenance copilot
 
-One joint shows friction growth consistent with gearbox wear.
+joint_2_elbow drawing more current for the same velocity.
 
 ## Metrics
 
@@ -16,6 +16,7 @@ Current per unit velocity rose 21.6% against its own baseline (2.429 -> 2.953); 
 ```json
 {
   "samples": 72000,
+  "moving_samples": 72000,
   "mean_current_a": 1.863,
   "max_temperature_c": 56.4,
   "temperature_slope_per_sample": 0.00016,
@@ -27,15 +28,6 @@ Current per unit velocity rose 21.6% against its own baseline (2.429 -> 2.953); 
 }
 ```
 
-### CRITICAL: joint_2_elbow: gearbox or bearing
-Efficiency drift 21.6% with temperature slope 0.00016.
-
-```json
-{
-  "hours_remaining": 24.8
-}
-```
-
 ## Recommended actions
 
-1. Schedule inspection of the flagged joint at the next maintenance window.
+1. Inspect joint_2_elbow at the next maintenance window.

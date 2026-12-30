@@ -27,9 +27,10 @@ half before it prompts.
 
 | Failure | Behavior |
 |---|---|
-| No API key | Offline stub returns the fallback dict; rule findings unaffected |
-| API error or timeout | Two retries with backoff, then `RuntimeError` |
-| Malformed JSON reply | Fences stripped, first object extracted, else `ValueError` |
+| No API key | Rule findings only; nothing is attributed to Claude |
+| API error or timeout | Two retries with backoff, then rule findings plus a "Model explanation unavailable" warning |
+| Malformed JSON reply | Fences stripped, first object extracted; if that fails, retried and handled as an API error |
+| Empty input | `ValueError`; the demo data is used only when no input is given |
 | Webhook unreachable | Failure recorded per target; report still printed |
 
 Rule-sourced findings never depend on the model, so a total API outage degrades the

@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 
 from ..llm import ClaudeClient
-from ..schemas import AgentReport, Finding
+from ..schemas import AgentReport, Finding, headline
 from .features import MotorSample, hours_to_threshold, joint_features
 from .sim import generate_telemetry
 
@@ -39,7 +39,9 @@ def analyze(
     client: ClaudeClient | None = None,
     sample_hz: float = 0.5,
 ) -> AgentReport:
-    samples = samples or generate_telemetry()
+    samples = generate_telemetry() if samples is None else samples
+    if not samples:
+        raise ValueError("no motor samples to analyze")
     client = client or ClaudeClient()
 
     by_joint: dict[str, list[MotorSample]] = defaultdict(list)
@@ -78,34 +80,14 @@ def analyze(
         SYSTEM,
         f"Per-joint features over the window (sample rate {sample_hz} Hz):\n"
         f"{json.dumps(features, indent=2)}",
-        fallback={
-            "headline": "One joint shows friction growth consistent with gearbox wear.",
-            "joints": [
-                {
-                    "joint": joint,
-                    "state": (
-                        "degrading"
-                        if stats["efficiency_drift_pct"] >= DRIFT_ALARM_PCT
-                        else "watch"
-                        if stats["efficiency_drift_pct"] >= DRIFT_WATCH_PCT
-                        else "healthy"
-                    ),
-                    "interpretation": (
-                        f"Efficiency drift {stats['efficiency_drift_pct']}% with temperature "
-                        f"slope {stats['temperature_slope_per_sample']}."
-                    ),
-                    "suspected_component": (
-                        "gearbox or bearing"
-                        if stats["efficiency_drift_pct"] >= DRIFT_WATCH_PCT
-                        else None
-                    ),
-                    "estimated_hours_remaining": hours_to_threshold(stats, sample_hz),
-                }
-                for joint, stats in features.items()
-            ],
-            "actions": ["Schedule inspection of the flagged joint at the next maintenance window."],
-        },
     )
+    worn = [f.title.split(" ")[0] for f in findings]
+    rule_summary = headline(findings, "No joint shows friction growth above the noise level.")
+    findings += client.failure_finding()
+    if verdict is None:
+        verdict = {
+            "actions": [f"Inspect {joint} at the next maintenance window." for joint in worn]
+        }
 
     for joint_view in verdict.get("joints") or []:
         if joint_view.get("state") in ("watch", "degrading"):
@@ -121,7 +103,7 @@ def analyze(
 
     return AgentReport(
         agent="Predictive maintenance copilot",
-        summary=verdict.get("headline", "Actuator telemetry analyzed."),
+        summary=verdict.get("headline") or rule_summary,
         findings=findings,
         metrics={
             f"{joint}_drift_pct": stats["efficiency_drift_pct"] for joint, stats in features.items()

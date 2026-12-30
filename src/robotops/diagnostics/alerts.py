@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.error
 import urllib.request
 
@@ -19,8 +20,8 @@ def send_alert(report: AgentReport, config: Config | None = None, *, dry_run: bo
     if config.discord_webhook:
         targets.append(("discord", config.discord_webhook, {"content": text}))
     if not targets or dry_run:
-        print(text)
-        return "printed to stdout (no webhook configured or dry run)"
+        print(text, file=sys.stderr)
+        return "printed to stderr (no webhook configured or dry run)"
 
     delivered = []
     for name, url, payload in targets:

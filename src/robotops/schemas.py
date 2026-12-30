@@ -20,6 +20,15 @@ class Finding:
         return asdict(self)
 
 
+def headline(findings: list[Finding], healthy: str) -> str:
+    """Summary used when there is no model answer: the worst rule finding, or the all-clear."""
+    ranked = [f for level in ("critical", "warning") for f in findings if f.severity == level]
+    if not ranked:
+        return healthy
+    more = f" (+{len(ranked) - 1} more)" if len(ranked) > 1 else ""
+    return f"{ranked[0].title}{more}."
+
+
 @dataclass
 class AgentReport:
     agent: str

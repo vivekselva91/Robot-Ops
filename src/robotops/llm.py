@@ -1,9 +1,9 @@
 """Thin wrapper around the Claude Messages API.
 
 Two things matter here. First, every agent asks for JSON and gets a parsed dict
-back, so downstream code never string-matches prose. Second, the wrapper runs
-offline: with no API key it returns a deterministic stub, which keeps the demos
-and the test suite usable without spending tokens.
+back, so downstream code never string-matches prose. Second, the wrapper never
+invents an answer: with no API key, or when the call fails, it returns None and
+the agent reports its rule findings alone.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from .config import Config, load_config
+from .schemas import Finding
 
 JSON_RULE = (
     "Reply with a single JSON object and nothing else. No prose before or after, "
@@ -25,6 +26,7 @@ class ClaudeClient:
         self.config = config or load_config()
         self.offline = offline or not self.config.live
         self._client = None
+        self.last_error: str | None = None
         if not self.offline:
             try:
                 import anthropic
@@ -39,12 +41,12 @@ class ClaudeClient:
         system: str,
         user: str,
         *,
-        fallback: dict[str, Any] | None = None,
         retries: int = 2,
-    ) -> dict[str, Any]:
-        """Send one prompt, return parsed JSON."""
+    ) -> dict[str, Any] | None:
+        """Send one prompt, return parsed JSON, or None if no model answer is available."""
+        self.last_error = None
         if self.offline:
-            return {"offline": True, **(fallback or {})}
+            return None
 
         last_error: Exception | None = None
         for attempt in range(retries + 1):
@@ -63,7 +65,14 @@ class ClaudeClient:
                 last_error = exc
                 if attempt < retries:
                     time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError(f"Claude call failed after {retries + 1} attempts: {last_error}")
+        self.last_error = f"Claude call failed after {retries + 1} attempts: {last_error}"
+        return None
+
+    def failure_finding(self) -> list[Finding]:
+        """Say so in the report when a live call failed. Being offline by choice is not a fault."""
+        if not self.last_error:
+            return []
+        return [Finding("warning", "Model explanation unavailable", self.last_error, "rule")]
 
 
 def _parse_json(text: str) -> dict[str, Any]:
@@ -74,4 +83,5 @@ def _parse_json(text: str) -> dict[str, Any]:
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end == -1:
         raise ValueError(f"No JSON object in model reply: {text[:200]}")
-    return json.loads(text[start : end + 1])
+    parsed = json.loads(text[start : end + 1])
+    return parsed

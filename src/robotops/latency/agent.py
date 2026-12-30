@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from ..llm import ClaudeClient
-from ..schemas import AgentReport, Finding
+from ..schemas import AgentReport, Finding, headline
 from .sim import generate_traces
 from .trace import Trace, dominant_stage, summarize
 
@@ -29,7 +29,9 @@ def analyze(
     client: ClaudeClient | None = None,
     budget_ms: float = 150.0,
 ) -> AgentReport:
-    traces = traces or generate_traces()
+    traces = generate_traces() if traces is None else traces
+    if not traces:
+        raise ValueError("no latency traces to analyze")
     client = client or ClaudeClient()
     summary = summarize(traces, budget_ms=budget_ms)
     worst_stage, worst_stats = dominant_stage(summary)
@@ -71,35 +73,35 @@ def analyze(
         f"Budget {budget_ms} ms, violated on {summary['budget_violation_pct']}% of traces.\n\n"
         "Five worst traces:\n"
         f"{json.dumps(summary['worst_traces'], indent=2)}",
-        fallback={
-            "headline": f"{worst_stage} dominates the p95 path.",
-            "primary_bottleneck": worst_stage,
-            "attribution": (
-                f"{worst_stage} contributes {worst_stats['share_of_p95_pct']}% of p95 latency "
-                f"with a {worst_stats['jitter_p95_minus_p50']} ms spread between p50 and p95."
-            ),
-            "secondary_factors": ["Periodic cloud_inference spikes consistent with cold starts."],
-            "actions": [
-                "Pin a warm model replica per region to remove cold-start spikes.",
-                "Move teleop command frames to a lower-latency transport than the video path.",
-            ],
-            "expected_saving_ms": round(worst_stats["p95"] - worst_stats["p50"], 1),
-        },
     )
-
+    rule_summary = headline(findings, f"Round trips stay within the {budget_ms:g} ms budget.")
+    findings += client.failure_finding()
     findings.append(
         Finding(
             severity="info",
-            title=f"Primary bottleneck: {verdict.get('primary_bottleneck', worst_stage)}",
-            detail=verdict.get("attribution", ""),
-            source="claude",
-            evidence={"expected_saving_ms": verdict.get("expected_saving_ms")},
+            title=f"Largest p95 stage: {worst_stage}",
+            detail=(
+                f"p95 {worst_stats['p95']} ms, {worst_stats['jitter_p95_minus_p50']} ms above "
+                "its median."
+            ),
+            source="rule",
         )
     )
+    if verdict and verdict.get("attribution"):
+        findings.append(
+            Finding(
+                severity="info",
+                title=f"Primary bottleneck: {verdict.get('primary_bottleneck') or worst_stage}",
+                detail=verdict["attribution"],
+                source="claude",
+                evidence={"expected_saving_ms": verdict.get("expected_saving_ms")},
+            )
+        )
+    verdict = verdict or {}
 
     return AgentReport(
         agent="Edge-to-cloud latency profiler",
-        summary=verdict.get("headline", "Latency window analyzed."),
+        summary=verdict.get("headline") or rule_summary,
         findings=findings,
         metrics={
             "traces": summary["traces"],
