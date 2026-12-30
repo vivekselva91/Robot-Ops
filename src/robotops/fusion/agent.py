@@ -14,7 +14,7 @@ import statistics
 from typing import Any
 
 from ..llm import ClaudeClient
-from ..schemas import AgentReport, Finding
+from ..schemas import AgentReport, Finding, headline
 from .ekf import EKF
 from .sim import SensorSample, generate_run
 
@@ -61,40 +61,47 @@ def _cross_checks(samples: list[SensorSample], dt: float, threshold: float = 0.2
     lidar_velocity = _windowed_velocity(samples, dt)
 
     pairs = {"odom_vs_imu": [], "odom_vs_lidar": [], "imu_vs_lidar": []}
-    divergent_spans: list[tuple[float, float]] = []
-    span_start: float | None = None
     for sample, lidar_v in zip(samples, lidar_velocity):
         pairs["odom_vs_imu"].append(abs(sample.odom_velocity - sample.imu_velocity))
         pairs["odom_vs_lidar"].append(abs(sample.odom_velocity - lidar_v))
         pairs["imu_vs_lidar"].append(abs(sample.imu_velocity - lidar_v))
-        diverging = pairs["odom_vs_imu"][-1] > threshold
-        if diverging and span_start is None:
-            span_start = sample.t
-        elif not diverging and span_start is not None:
-            divergent_spans.append((round(span_start, 2), round(sample.t, 2)))
-            span_start = None
-    if span_start is not None:
-        divergent_spans.append((round(span_start, 2), round(samples[-1].t, 2)))
 
-    means = {name: round(statistics.fmean(values), 4) for name, values in pairs.items()}
-    # A fault that lasts three seconds inside a twelve-second run barely moves the
-    # mean. The 90th percentile keeps short, severe episodes visible.
+    # A sensor is the outlier while it disagrees with both others. Looking for sustained
+    # windows, not a percentile of the whole run, keeps short faults in long runs visible.
+    times = [sample.t for sample in samples]
+    windows = {
+        sensor: _sustained(
+            times, [a > threshold and b > threshold for a, b in zip(pairs[x], pairs[y])], 10
+        )
+        for sensor, (x, y) in {
+            "odom": ("odom_vs_imu", "odom_vs_lidar"),
+            "imu": ("odom_vs_imu", "imu_vs_lidar"),
+            "lidar": ("odom_vs_lidar", "imu_vs_lidar"),
+        }.items()
+    }
+    length = {sensor: sum(end - start for start, end in spans) for sensor, spans in windows.items()}
+    outlier = max(length, key=length.get)
     p90 = {name: round(_percentile(values, 90), 4) for name, values in pairs.items()}
-    votes = {
-        "odom": p90["odom_vs_imu"] + p90["odom_vs_lidar"],
-        "imu": p90["odom_vs_imu"] + p90["imu_vs_lidar"],
-        "lidar": p90["odom_vs_lidar"] + p90["imu_vs_lidar"],
-    }
-    outlier = max(votes, key=votes.get)
-    disagreement = max(p90.values())
-    windows = [span for span in divergent_spans if span[1] - span[0] >= 10 * dt]
     return {
-        "pairwise_mean_abs_diff": means,
+        "pairwise_mean_abs_diff": {k: round(statistics.fmean(v), 4) for k, v in pairs.items()},
         "pairwise_p90_abs_diff": p90,
-        "outlier_sensor": outlier if disagreement > threshold and windows else None,
-        "disagreement_score": round(disagreement, 4),
-        "divergent_windows": windows,
+        "outlier_sensor": outlier if windows[outlier] else None,
+        "disagreement_score": round(max(p90.values()), 4),
+        "divergent_windows": windows[outlier],
     }
+
+
+def _sustained(times: list[float], flags: list[bool], minimum: int) -> list[tuple[float, float]]:
+    """(start, end) of every run of at least `minimum` consecutive true flags."""
+    spans, start = [], None
+    for i, flag in enumerate([*flags, False]):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if i - start >= minimum:
+                spans.append((round(times[start], 2), round(times[min(i, len(times) - 1)], 2)))
+            start = None
+    return spans
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -161,8 +168,8 @@ def run_fusion(samples: list[SensorSample], noise: dict[str, float] | None = Non
             "mean_abs_residual": round(statistics.fmean(abs(r) for r in values), 4),
             "max_abs_residual": round(max(abs(r) for r in values), 4),
             "mean_nis": round(statistics.fmean(nis[sensor]), 3),
-            "pct_nis_over_3": round(
-                100 * sum(1 for v in nis[sensor] if v > 3.0) / len(nis[sensor]), 1
+            "pct_outside_3_sigma": round(
+                100 * sum(1 for v in nis[sensor] if v > 9.0) / len(nis[sensor]), 1
             ),
         }
         for sensor, values in residuals.items()
@@ -182,10 +189,8 @@ def detect_disagreement(stats: dict[str, Any], nis_threshold: float = 3.0) -> li
                 severity="critical",
                 title=f"{outlier} disagrees with the other two sensors",
                 detail=(
-                    f"Pairwise p90 absolute differences {cross['pairwise_p90_abs_diff']} put "
-                    f"{outlier} furthest from consensus (score {cross['disagreement_score']}). "
-                    + (f"Sustained divergence over {len(windows)} window(s): {windows}."
-                       if windows else "No sustained window, so this may be noise.")
+                    f"Sustained divergence from both others over {len(windows)} window(s): "
+                    f"{windows}. Pairwise p90 differences: {cross['pairwise_p90_abs_diff']}."
                 ),
                 source="rule",
                 evidence=cross,
@@ -199,7 +204,7 @@ def detect_disagreement(stats: dict[str, Any], nis_threshold: float = 3.0) -> li
                     title=f"{sensor} innovations exceed the chi-square gate",
                     detail=(
                         f"Mean NIS {values['mean_nis']} against a {nis_threshold} gate; "
-                        f"{values['pct_nis_over_3']}% of updates fell outside 3 sigma. "
+                        f"{values['pct_outside_3_sigma']}% of updates fell outside 3 sigma. "
                         "A sensor the filter over-trusts can still show a small NIS, so read "
                         "this alongside the cross-sensor check."
                     ),
@@ -215,7 +220,9 @@ def analyze(
     *,
     client: ClaudeClient | None = None,
 ) -> AgentReport:
-    samples = samples or generate_run()
+    samples = generate_run() if samples is None else samples
+    if len(samples) < 2:
+        raise ValueError("fusion needs at least 2 samples")
     client = client or ClaudeClient()
     stats = run_fusion(samples)
     findings = detect_disagreement(stats)
@@ -230,30 +237,22 @@ def analyze(
         "Worst 12 timesteps by odometry residual:\n"
         f"{json.dumps(worst_window, indent=2)}"
     )
-    verdict = client.ask_json(
-        SYSTEM,
-        prompt,
-        fallback={
-            "diagnosis": "Odometry velocity disagrees with IMU and LiDAR during part of the run.",
-            "likely_cause": "Wheel slip: encoders report motion the body never experienced.",
-            "confidence": 0.7,
-            "weight_adjustments": [
-                {
-                    "sensor": "odom",
-                    "current_r": stats["noise"]["odom"],
-                    "suggested_r": round(stats["noise"]["odom"] * 10, 4),
-                    "reason": "Deweight encoders while slip persists.",
-                }
-            ],
-            "actions": ["Gate odometry updates on an IMU-vs-encoder consistency check."],
-        },
-    )
-
-    if verdict.get("diagnosis"):
+    verdict = client.ask_json(SYSTEM, prompt)
+    rule_summary = headline(findings, "All three sensors agree.")
+    findings += client.failure_finding()
+    outlier = stats["cross_checks"]["outlier_sensor"]
+    if verdict is None:
+        cause = {
+            "odom": "Check for wheel slip or an encoder fault.",
+            "imu": "Check for IMU bias or saturation.",
+            "lidar": "Check scan matching and localization.",
+        }
+        verdict = {"actions": [cause[outlier]] if outlier else []}
+    elif verdict.get("diagnosis"):
         findings.append(
             Finding(
-                severity="warning",
-                title=verdict.get("likely_cause", "Model diagnosis"),
+                severity="warning" if outlier else "info",
+                title=verdict.get("likely_cause") or "Model diagnosis",
                 detail=verdict["diagnosis"],
                 source="claude",
                 evidence={"confidence": verdict.get("confidence")},
@@ -269,7 +268,7 @@ def analyze(
 
     return AgentReport(
         agent="Sensor fusion anomaly agent",
-        summary=verdict.get("diagnosis", "Fusion run analyzed."),
+        summary=verdict.get("diagnosis") or rule_summary,
         findings=findings,
         metrics={
             **{f"{k}_mean_nis": v["mean_nis"] for k, v in stats["per_sensor"].items()},

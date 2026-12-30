@@ -13,7 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 llm = ["anthropic>=0.40"]
-dev = ["pytest>=7", "ruff>=0.4"]
+dev = ["pytest>=7", "pytest-cov>=5", "ruff>=0.4"]
 
 [project.scripts]
 robotops = "robotops.cli:main"
@@ -24,6 +24,10 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "BLE"]
+ignore = ["B905", "E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

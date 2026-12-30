@@ -11,6 +11,8 @@ import statistics
 from dataclasses import dataclass
 from typing import Any
 
+MIN_VELOCITY = 0.05  # rad/s; slower than this counts as not moving
+
 
 @dataclass
 class MotorSample:
@@ -38,18 +40,22 @@ def linear_trend(values: list[float]) -> float:
 def joint_features(samples: list[MotorSample], baseline_fraction: float = 0.2) -> dict[str, Any]:
     currents = [s.current_a for s in samples]
     temps = [s.temperature_c for s in samples]
+    # A joint holding still draws current at zero velocity; the ratio is meaningless there.
     efficiency = [
-        s.current_a / max(abs(s.actual_velocity), 1e-3) for s in samples
+        abs(s.current_a / s.actual_velocity)
+        for s in samples
+        if abs(s.actual_velocity) >= MIN_VELOCITY
     ]
     tracking_error = [abs(s.commanded_velocity - s.actual_velocity) for s in samples]
 
-    split = max(2, int(len(samples) * baseline_fraction))
-    baseline = statistics.fmean(efficiency[:split])
-    recent = statistics.fmean(efficiency[-split:])
+    split = max(2, int(len(efficiency) * baseline_fraction))
+    baseline = statistics.fmean(efficiency[:split]) if efficiency else 0.0
+    recent = statistics.fmean(efficiency[-split:]) if efficiency else 0.0
     drift_pct = 100 * (recent - baseline) / baseline if baseline else 0.0
 
     return {
         "samples": len(samples),
+        "moving_samples": len(efficiency),
         "mean_current_a": round(statistics.fmean(currents), 3),
         "max_temperature_c": round(max(temps), 1),
         "temperature_slope_per_sample": round(linear_trend(temps), 5),

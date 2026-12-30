@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 from typing import Any
 
 from ..llm import ClaudeClient
@@ -47,14 +48,40 @@ def preprocess(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def metric_shifts(metrics: list[dict[str, Any]], min_sigma: float = 6.0) -> list[dict[str, Any]]:
+    """Metrics that left their own normal range, earliest first.
+
+    Normal is the first half of the window. A shift needs three readings in a row beyond
+    `min_sigma`, so single spikes do not count.
+    """
+    half = metrics[: len(metrics) // 2]
+    shifts = []
+    for key in sorted({k for row in metrics for k in row if k != "t"}):
+        normal = [r[key] for r in half if isinstance(r.get(key), (int, float))]
+        if len(normal) < 5:
+            continue
+        mean = statistics.fmean(normal)
+        spread = max(statistics.pstdev(normal), abs(mean) * 0.01, 1e-9)
+        rows = [r for r in metrics if isinstance(r.get(key), (int, float))]
+        for trio in zip(rows, rows[1:], rows[2:]):
+            if all(abs(r[key] - mean) > min_sigma * spread for r in trio):
+                last = rows[-1][key]
+                shifts.append(
+                    {"metric": key, "t": trio[0]["t"], "normal": round(mean, 1), "last": last}
+                )
+                break
+    return sorted(shifts, key=lambda s: s["t"])
+
+
 def analyze(
     bundle: dict[str, Any] | None = None,
     *,
     client: ClaudeClient | None = None,
 ) -> AgentReport:
-    bundle = bundle or build_incident()
+    bundle = build_incident() if bundle is None else bundle
     client = client or ClaudeClient()
     derived = preprocess(bundle)
+    derived["metric_shifts"] = metric_shifts(bundle["metrics"])
 
     tail_logs = bundle["logs"][-40:]
     metric_tail = bundle["metrics"][-40:]
@@ -66,59 +93,59 @@ def analyze(
         f"Logs (tail):\n{json.dumps(tail_logs, indent=2)}\n\n"
         f"Metrics (tail):\n{json.dumps(metric_tail, indent=2)}\n\n"
         f"State snapshots:\n{json.dumps(bundle['snapshots'][-6:], indent=2)}",
-        fallback={
-            "title": "E-stop from LiDAR watchdog during CPU starvation",
-            "timeline": [
-                {"t": 22.0, "event": "cpu_core3 saturates above 90%"},
-                {"t": 27.0, "event": "lidar_driver reports frame timeouts"},
-                {"t": 29.8, "event": "safety_monitor asserts E-stop"},
-            ],
-            "proximate_cause": "The LiDAR watchdog fired after scans exceeded the 50 ms deadline.",
-            "root_cause": (
-                "A localization thread saturated core 3, starving the LiDAR driver callback "
-                "until message age crossed the watchdog threshold."
-            ),
-            "layer": "kernel/scheduling",
-            "confidence": 0.78,
-            "contributing_factors": [
-                "No CPU affinity set for the localization thread.",
-                "Watchdog threshold leaves no margin for scheduling jitter.",
-            ],
-            "corrective_actions": [
-                "Pin the localization thread to a dedicated core and cap its rate.",
-                "Alert on lidar_msg_age_ms trending above 35 ms before the watchdog fires.",
-            ],
-            "evidence_gaps": ["No per-thread scheduler trace in the bundle."],
-        },
     )
 
-    findings = [
-        Finding(
-            severity="critical",
-            title="Proximate cause",
-            detail=verdict.get("proximate_cause", ""),
-            source="claude",
-        ),
-        Finding(
-            severity="critical",
-            title=f"Root cause ({verdict.get('layer', 'unknown')} layer)",
-            detail=verdict.get("root_cause", ""),
-            source="claude",
-            evidence={"confidence": verdict.get("confidence"), **derived},
-        ),
-    ]
+    errors = [log for log in bundle["logs"] if log["lvl"] in ("ERROR", "FATAL")]
+    findings = client.failure_finding()
+    if errors:
+        first = min(errors, key=lambda log: log["t"])
+        findings.append(
+            Finding(
+                severity="critical",
+                title=f"First error came from {first['src']}",
+                detail=f"t={first['t']}: {first['msg']}",
+                source="rule",
+                evidence=derived,
+            )
+        )
+    for shift in derived["metric_shifts"]:
+        findings.append(
+            Finding(
+                severity="warning",
+                title=f"{shift['metric']} left its normal range",
+                detail=(
+                    f"From t={shift['t']}: normally {shift['normal']}, last {shift['last']}. "
+                    "Earlier is not proof of cause."
+                ),
+                source="rule",
+                evidence=shift,
+            )
+        )
+    if verdict is None:
+        verdict = {"corrective_actions": []}
+    else:
+        for title, key in (
+            ("Proximate cause", "proximate_cause"),
+            (f"Root cause ({verdict.get('layer') or 'unknown'} layer)", "root_cause"),
+        ):
+            if verdict.get(key):
+                findings.append(
+                    Finding(
+                        severity="critical",
+                        title=title,
+                        detail=verdict[key],
+                        source="claude",
+                        evidence={"confidence": verdict.get("confidence")},
+                    )
+                )
     for factor in verdict.get("contributing_factors") or []:
-        findings.append(
-            Finding(severity="warning", title="Contributing factor", detail=factor, source="claude")
-        )
+        findings.append(Finding("warning", "Contributing factor", factor, "claude"))
     for gap in verdict.get("evidence_gaps") or []:
-        findings.append(
-            Finding(severity="info", title="Evidence gap", detail=gap, source="claude")
-        )
+        findings.append(Finding("info", "Evidence gap", gap, "claude"))
 
     return AgentReport(
         agent="Automated root cause analysis",
-        summary=verdict.get("title", "Incident analyzed."),
+        summary=verdict.get("title") or f"{bundle['trigger']}: evidence collected, cause not determined.",
         findings=findings,
         metrics={
             "trigger": bundle["trigger"],

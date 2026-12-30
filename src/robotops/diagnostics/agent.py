@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from ..llm import ClaudeClient
-from ..schemas import AgentReport, Finding
+from ..schemas import AgentReport, Finding, headline
 from .model import DiagnosticStatus, aggregate, stale_nodes
 from .sim import generate_stream
 
@@ -19,6 +19,7 @@ Return JSON:
  "correlations": [{"observation": str, "implication": str}],
  "watch_list": [str], "actions": [str]}"""
 
+SEVERITY = ["info", "warning", "critical"]
 CRITICAL_NODES = {"camera_driver", "lidar_driver", "motor_bridge"}
 
 
@@ -28,7 +29,9 @@ def analyze(
     client: ClaudeClient | None = None,
     uptime_target: float = 99.0,
 ) -> AgentReport:
-    statuses = statuses or generate_stream()
+    statuses = generate_stream() if statuses is None else statuses
+    if not statuses:
+        raise ValueError("no diagnostic messages to analyze")
     client = client or ClaudeClient()
     health = aggregate(statuses)
     now = max(status.stamp for status in statuses)
@@ -42,9 +45,9 @@ def analyze(
                     severity="critical" if name in CRITICAL_NODES else "warning",
                     title=f"{name} below uptime target",
                     detail=(
-                        f"Uptime {node.uptime_pct}% against a {uptime_target}% target across "
-                        f"{len(node.failures)} failure episode(s); MTBF "
-                        + (f"{node.mtbf_seconds}s." if node.mtbf_seconds else "not yet measurable.")
+                        f"Uptime {node.uptime_pct}% against a {uptime_target}% target with "
+                        f"{len(node.failures)} failure episode(s)"
+                        + (f"; MTBF {node.mtbf_seconds}s." if node.mtbf_seconds else ".")
                     ),
                     source="rule",
                     evidence=node.to_dict(),
@@ -76,19 +79,14 @@ def analyze(
         "Per-node health over the window:\n"
         f"{json.dumps(table, indent=2)}\n\n"
         f"Currently stale nodes: {stale or 'none'}",
-        fallback={
-            "headline": "Fleet degraded: camera driver dropped out twice.",
-            "fleet_state": "degraded",
-            "correlations": [
-                {
-                    "observation": "camera_driver went stale while ekf_localization CPU was above 90%.",
-                    "implication": "The dropout is likely CPU starvation, not a camera fault.",
-                }
-            ],
-            "watch_list": ["camera_driver", "ekf_localization"],
-            "actions": ["Pin ekf_localization to its own core and re-run the window."],
-        },
     )
+    rule_summary = headline(findings, f"All {len(health)} nodes meet the uptime target.")
+    findings += client.failure_finding()
+    if verdict is None:
+        worst_level = max((f.severity for f in findings), key=SEVERITY.index, default="info")
+        verdict = {
+            "fleet_state": {"info": "healthy", "warning": "degraded"}.get(worst_level, "critical")
+        }
 
     for correlation in verdict.get("correlations") or []:
         findings.append(
@@ -103,7 +101,7 @@ def analyze(
     worst = min((n.uptime_pct for n in health.values()), default=100.0)
     return AgentReport(
         agent="ROS 2 diagnostics and uptime agent",
-        summary=verdict.get("headline", "Diagnostics window analyzed."),
+        summary=verdict.get("headline") or rule_summary,
         findings=findings,
         metrics={
             "nodes_tracked": len(health),

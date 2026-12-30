@@ -33,10 +33,12 @@ class NodeHealth:
     last_level: int | None = None
     cpu: list[float] = field(default_factory=list)
     memory: list[float] = field(default_factory=list)
+    missed_samples: int = 0  # heartbeats expected but never received
 
     @property
     def uptime_pct(self) -> float:
-        return round(100.0 * self.ok_samples / self.samples, 2) if self.samples else 0.0
+        expected = self.samples + self.missed_samples
+        return round(100.0 * self.ok_samples / expected, 2) if expected else 0.0
 
     @property
     def mtbf_seconds(self) -> float | None:
@@ -50,6 +52,7 @@ class NodeHealth:
         return {
             "node": self.name,
             "uptime_pct": self.uptime_pct,
+            "missed_heartbeats": self.missed_samples,
             "failure_episodes": len(self.failures),
             "mtbf_s": self.mtbf_seconds,
             "mean_cpu_pct": round(statistics.fmean(self.cpu), 1) if self.cpu else None,
@@ -58,8 +61,13 @@ class NodeHealth:
         }
 
 
-def aggregate(statuses: list[DiagnosticStatus]) -> dict[str, NodeHealth]:
+def aggregate(
+    statuses: list[DiagnosticStatus], timeout: float = 5.0
+) -> dict[str, NodeHealth]:
+    """Per-node health. Silence longer than `timeout` counts as downtime and as a failure:
+    a crashed node stops publishing, so its last message says OK forever."""
     health: dict[str, NodeHealth] = {}
+    stamps: dict[str, list[float]] = {}
     for status in sorted(statuses, key=lambda s: s.stamp):
         node = health.setdefault(status.name, NodeHealth(name=status.name))
         node.samples += 1
@@ -76,6 +84,18 @@ def aggregate(statuses: list[DiagnosticStatus]) -> dict[str, NodeHealth]:
             node.cpu.append(float(status.values["cpu_pct"]))
         if "mem_mb" in status.values:
             node.memory.append(float(status.values["mem_mb"]))
+        stamps.setdefault(status.name, []).append(status.stamp)
+    if not statuses:
+        return health
+    window_end = max(status.stamp for status in statuses)
+    for name, seen in stamps.items():
+        gaps = [b - a for a, b in zip(seen, seen[1:])]
+        period = statistics.median(gaps) if gaps else 0.0
+        for start, gap in zip(seen, [*gaps, window_end - seen[-1]]):
+            if gap > timeout:
+                node = health[name]
+                node.missed_samples += max(1, round(gap / period) - 1) if period > 0 else 1
+                node.failures = sorted([*node.failures, start])
     return health
 
 

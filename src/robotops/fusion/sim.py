@@ -13,8 +13,8 @@ class SensorSample:
     odom_velocity: float
     imu_velocity: float
     lidar_position: float
-    true_velocity: float
-    slipping: bool
+    true_velocity: float | None = None  # known only in simulation
+    slipping: bool = False
 
     def to_dict(self) -> dict[str, float | bool]:
         return {
